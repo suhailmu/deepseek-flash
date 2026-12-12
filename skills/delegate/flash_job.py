@@ -32,6 +32,7 @@ Tested with OpenCode v2.5.1.
 import argparse
 import datetime
 import getpass
+import http.client
 import json
 import math
 import os
@@ -91,9 +92,10 @@ NO_KEY = ("No OpenRouter key found.\n"
           "  1. Make a key at https://openrouter.ai/settings/keys and give it a monthly spending limit (for example $20).\n"
           f"  2. Copy it, then run {SETUP} in Claude Code (it reads the key from the clipboard).\n"
           "     Do not paste the key into the chat.\n"
-          "  (A key in OPENROUTER_API_KEY also works, but a saved key is safer: code run in a job cannot read it.)")
+          "  (A key in OPENROUTER_API_KEY also works, but a saved key is safer: on macOS, code run in a job cannot read it.)")
 OPENCODE_MISSING = ("OpenCode is not installed (DeepSeek Flash works through it).\n"
                     f"  Install it: npm install -g @opencode/cli@{TESTED_OPENCODE}   (needs Node.js: https://nodejs.org)")
+NOT_A_KEY = "is not an OpenRouter key (they start with sk-or- and have no spaces or line breaks)"
 NO_CREDITS = ("Your OpenRouter account has no credits left ({}): add credits at https://openrouter.ai/settings/credits")
 LIMIT_USED_UP = ("The key's spending limit is used up: raise it at https://openrouter.ai/settings/keys, "
                  "or wait for it to reset")
@@ -121,16 +123,21 @@ def _tilde(path):
 def resolve_key(key_file=None):
     """(key, where it came from, folders the sandbox must not read). Order: --key-file, the key saved by
     `setup`, OPENROUTER_API_KEY. Never prints the key."""
+    dflt = default_key_file()
     if key_file:
         path = os.path.abspath(os.path.expanduser(key_file))
         if not os.path.isfile(path):
             raise SystemExit(f"the key file {_tilde(path)} does not exist")
-    elif os.path.isfile(default_key_file()):
-        path = default_key_file()
+    elif os.path.lexists(dflt):
+        if not os.path.isfile(dflt):  # a folder or a broken link: never fall back to another key silently
+            raise SystemExit(f"{_tilde(dflt)} is not a key file (a folder or a broken link): move it away, then run {SETUP}")
+        path = dflt
     else:
         key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         if not key:
             raise SystemExit(NO_KEY)
+        if not KEY_RE.fullmatch(key):
+            raise SystemExit(f"OPENROUTER_API_KEY {NOT_A_KEY}; fix it, or save the key with {SETUP}")
         return key, "OPENROUTER_API_KEY", []
     try:
         with open(path) as f:
@@ -139,10 +146,18 @@ def resolve_key(key_file=None):
         raise SystemExit(f"cannot read the key file {_tilde(path)}: {e.strerror}")
     if not key:
         raise SystemExit(f"the key file {_tilde(path)} is empty.\n{NO_KEY}")
+    if not KEY_RE.fullmatch(key):  # checked before the key goes into any header or message
+        raise SystemExit(f"the key file {_tilde(path)} holds something that {NOT_A_KEY}; run {SETUP} again")
     return key, _tilde(path), [os.path.dirname(path), os.path.dirname(os.path.realpath(path))]
 
 
+def _redact(text, key):
+    return text.replace(key, "[REDACTED]") if key and isinstance(text, str) else text
+
+
 def _api(method, path, key=None, body=None, timeout=20):
+    """(HTTP status, JSON body). Status 0 only when no answer came; an unreadable answer keeps its status.
+    The key never appears in what this returns, even if an error message or the server quotes it."""
     hdrs = {"Accept": "application/json"}
     if key:
         hdrs["Authorization"] = "Bearer " + key
@@ -150,17 +165,28 @@ def _api(method, path, key=None, body=None, timeout=20):
     if body is not None:
         data = json.dumps(body).encode()
         hdrs["Content-Type"] = "application/json"
-    req = urllib.request.Request(OPENROUTER + path, data=data, headers=hdrs, method=method)
     try:
-        with flash_proxy.OPENER.open(req, timeout=timeout) as r:  # never follows a redirect
-            return r.status, json.loads(r.read() or b"null")
+        req = urllib.request.Request(OPENROUTER + path, data=data, headers=hdrs, method=method)
+        resp = flash_proxy.OPENER.open(req, timeout=timeout)  # never follows a redirect
     except urllib.error.HTTPError as e:
+        resp = e
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
+        return 0, {"error": _redact(str(getattr(e, "reason", e)), key)[:200]}
+    status = resp.getcode()
+    try:
+        raw = resp.read()
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        return status, {"error": f"OpenRouter's answer was cut off ({type(e).__name__})"}
+    finally:
         try:
-            return e.code, json.loads(e.read() or b"null")
-        except (ValueError, OSError):
-            return e.code, None
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        return 0, {"error": str(getattr(e, "reason", e))[:200]}
+            resp.close()
+        except Exception:
+            pass
+    try:
+        text = _redact((raw or b"null").decode("utf-8", "replace"), key)
+        return status, json.loads(text)
+    except ValueError:
+        return status, {"error": "OpenRouter's answer was not JSON"}
 
 
 def openrouter_get(path, key=None, timeout=20):
@@ -172,7 +198,19 @@ def openrouter_post(path, key, body, timeout=60):
     return _api("POST", path, key, body, timeout)
 
 
+def _num(x):
+    """A finite number from an API or ledger field, or None."""
+    if isinstance(x, bool):
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _usd(x):
+    x = _num(x)
     if x is None:
         return "?"
     a = abs(x)
@@ -210,11 +248,11 @@ def key_status(key):
 def credit_balance(key):
     """The account's credit left, or None if OpenRouter does not say."""
     st, body = openrouter_get("/api/v1/credits", key)
-    try:
-        d = body["data"]
-        return float(d["total_credits"]) - float(d["total_usage"])
-    except (TypeError, KeyError, ValueError):
+    d = body.get("data") if isinstance(body, dict) else None
+    if st != 200 or not isinstance(d, dict):
         return None
+    total, used = _num(d.get("total_credits")), _num(d.get("total_usage"))
+    return None if total is None or used is None else total - used
 
 
 def spend_line(info):
@@ -223,7 +261,7 @@ def spend_line(info):
     if info.get("limit") is None:
         parts.append("no spending limit set")
     else:
-        parts.append(f"limit {_usd(info['limit'])}, {_usd(info.get('limit_remaining'))} left")
+        parts.append(f"limit {_usd(info.get('limit'))}, {_usd(info.get('limit_remaining'))} left")
     return ", ".join(parts)
 
 
@@ -246,6 +284,15 @@ def error_hint(status, message=""):
     return f"OpenRouter answered HTTP {status}: {message[:200]}" if status >= 400 else ""
 
 
+def cost_is_complete(reqs):
+    """False if any request was sent but its cost never came back (the proxy then stops the job)."""
+    for r in reqs:
+        st = r.get("status") or 0
+        if st == 599 or (r.get("method") == "POST" and not r.get("refused") and st < 400 and r.get("cost") is None):
+            return False
+    return True
+
+
 def upstream_problems(reqs):
     """Hints for the errors OpenRouter returned during a job (the proxy's own refusals are reported elsewhere)."""
     out = []
@@ -254,7 +301,8 @@ def upstream_problems(reqs):
         if r.get("refused") or st < 400:
             continue
         if st == 599:
-            h = "the connection to OpenRouter failed during the job, so it was stopped to keep the cost known"
+            h = ("the connection to OpenRouter failed during the job: that request's cost is unknown, so no more "
+                 "requests were sent (the bill is at https://openrouter.ai/activity)")
         else:
             body = r.get("error_body") or ""
             try:
@@ -268,11 +316,21 @@ def upstream_problems(reqs):
 
 
 def read_clipboard():
+    tried = []
     for cmd in CLIP_READ:
         if shutil.which(cmd[0]):
-            return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
-    raise SystemExit("No clipboard tool found (pbpaste, wl-paste, xclip or xsel). From your own terminal, pipe the "
-                     "key in instead: <a command that prints the key> | python3 flash_job.py setup --stdin")
+            tried.append(cmd[0])
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if r.returncode == 0:
+                return r.stdout
+    how = ("From your own terminal, pipe the key in instead: <a command that prints the key> | "
+           "python3 flash_job.py setup --stdin")
+    if tried:
+        raise SystemExit(f"Could not read the clipboard ({', '.join(tried)} failed). {how}")
+    raise SystemExit(f"No clipboard tool found (pbpaste, wl-paste, xclip or xsel). {how}")
 
 
 def clear_clipboard():
@@ -300,56 +358,93 @@ def save_key(text, verify=True):
         problem, info = key_status(key)
         if problem:
             raise SystemExit(problem + "\nNothing was saved.")
-    d = config_dir()
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    os.chmod(d, 0o700)
-    fd, tmp = tempfile.mkstemp(dir=d, prefix=".key-")  # created 0600
-    with os.fdopen(fd, "w") as f:
-        f.write(key + "\n")
-    os.replace(tmp, default_key_file())
-    return default_key_file(), info
+    d, path = config_dir(), default_key_file()
+    if os.path.isdir(path) and not os.path.islink(path):
+        raise SystemExit(f"{_tilde(path)} is a folder, not a key file: move it away and run setup again. "
+                         "Nothing was saved.")
+    tmp = None
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".key-")  # created 0600
+        with os.fdopen(fd, "w") as f:
+            f.write(key + "\n")
+        os.replace(tmp, path)
+        tmp = None
+    except OSError as e:
+        raise SystemExit(f"could not save the key in {_tilde(d)}: {e.strerror or e}. Nothing was saved.")
+    finally:
+        if tmp and os.path.lexists(tmp):  # never leave a second copy of the key behind
+            os.remove(tmp)
+    return path, info
+
+
+def ledger_path():
+    return os.path.join(config_dir(), "jobs.jsonl")
 
 
 def record_job(s):
-    """Add a finished job to the ledger that `usage` reads (no key, no code, no paths)."""
+    """Add a finished job to the spend record that `usage` reads (no key, no code, no paths).
+    Returns a warning if it could not be recorded. Never writes through a link."""
     rec = {"ts": round(time.time()), "date": time.strftime("%Y-%m-%d"), "job_id": s["job_id"], "stopped": s["stopped"],
-           "cost_usd": s["proxy_cost_usd"], "opencode_cost_usd": s["cost_usd"], "steps": s["steps"],
-           "wall_s": s["wall_s"], "tokens": s["tokens"]}
+           "cost_usd": s["proxy_cost_usd"], "cost_complete": s["cost_complete"], "opencode_cost_usd": s["cost_usd"],
+           "steps": s["steps"], "wall_s": s["wall_s"], "tokens": s["tokens"]}
+    path = ledger_path()
     try:
-        d = config_dir()
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        with open(os.path.join(d, "jobs.jsonl"), "a") as f:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0), 0o600)
+        with os.fdopen(fd, "a") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise OSError("it is not a plain file")
             f.write(json.dumps(rec) + "\n")
-    except OSError:
-        pass
+        return None
+    except OSError as e:
+        return f"this job's cost was not added to the spend record {_tilde(path)} ({e.strerror or e})"
 
 
 def usage_report(key_file=None, out=print):
     out("DeepSeek Flash: spend")
-    recs = []
+    recs, skipped, unreadable = [], 0, None
     try:
-        with open(os.path.join(config_dir(), "jobs.jsonl")) as f:
+        with open(ledger_path()) as f:
             for ln in f:
                 try:
-                    recs.append(json.loads(ln))
+                    r = json.loads(ln)
                 except ValueError:
-                    pass
-    except OSError:
+                    r = None
+                if isinstance(r, dict) and _num(r.get("cost_usd")) is not None:
+                    recs.append(r)
+                elif ln.strip():
+                    skipped += 1
+    except FileNotFoundError:
         pass
+    except OSError as e:
+        unreadable = e.strerror or str(e)
+    if unreadable:
+        out(f"  Could not read the spend record {_tilde(ledger_path())} ({unreadable}): the job totals below are "
+            "missing jobs")
     today = time.strftime("%Y-%m-%d")
     for label, sel in (("today", lambda r: r.get("date") == today),
                        ("this month", lambda r: str(r.get("date", ""))[:7] == today[:7]),
                        ("all time", lambda r: True)):
         js = [r for r in recs if sel(r)]
-        cost = sum(r.get("cost_usd") or 0 for r in js)
-        tok = sum((r.get("tokens") or {}).get(k) or 0 for r in js for k in ("input", "cache_read", "output", "reasoning"))
-        out(f"  Jobs run on this computer {label}: {len(js)} job{'' if len(js) == 1 else 's'}, {_usd(cost)} billed, "
-            f"{_k(tok)} tokens")
+        cost = sum(_num(r.get("cost_usd")) or 0 for r in js)
+        tok = sum(_num(t.get(k)) or 0 for r in js for t in [r.get("tokens")] if isinstance(t, dict)
+                  for k in ("input", "cache_read", "output", "reasoning"))
+        unknown = any(r.get("cost_complete") is False for r in js)
+        out(f"  Jobs run on this computer {label}: {len(js)} job{'' if len(js) == 1 else 's'}, {_usd(cost)} billed"
+            f"{' (some costs unknown)' if unknown else ''}, {_k(tok)} tokens")
+    if skipped:
+        out(f"  ({skipped} unreadable line{'' if skipped == 1 else 's'} in the spend record skipped)")
     try:
         key = resolve_key(key_file)[0]
-    except SystemExit:
+    except SystemExit as e:
         key = None
-        out(f"  No OpenRouter key is set up, so OpenRouter's own figures are not shown (run {SETUP}).")
+        if str(e) == NO_KEY:
+            out(f"  No OpenRouter key is set up, so OpenRouter's own figures are not shown (run {SETUP}).")
+        else:
+            out(f"  OpenRouter key: {str(e).splitlines()[0]}")
     if key:
         problem, info = key_status(key)
         if problem:
@@ -403,8 +498,8 @@ def doctor(repo=None, key_file=None, live=False, out=print):
         sb = bool(shutil.which("sandbox-exec"))
         line(True if sb else None, "sandbox: macOS sandbox-exec" if sb else "sandbox-exec not found: jobs would run unconfined")
     else:
-        line(None, "no sandbox on this system: OpenCode and the tests run with your user's rights",
-             "use it only on repositories you trust")
+        line(None, "no sandbox on this system: OpenCode and the tests run with your user's rights, and code they "
+                   "run could read your saved key", "use it only on repositories you trust")
 
     key, problem = None, None
     try:
@@ -429,7 +524,7 @@ def doctor(repo=None, key_file=None, live=False, out=print):
             line(False, problem)
         else:
             line(True, f"OpenRouter accepts the key: {spend_line(info)}")
-            left = info.get("limit_remaining")
+            left = _num(info.get("limit_remaining"))
             if info.get("limit") is None:
                 line(None, "the key has no spending limit", "set a monthly limit at https://openrouter.ai/settings/keys "
                                                            "(for example $20)")
@@ -474,11 +569,17 @@ def doctor(repo=None, key_file=None, live=False, out=print):
         st, body = openrouter_post("/api/v1/chat/completions", key, {
             "model": MODEL, "provider": PIN, "max_tokens": 64, "usage": {"include": True},
             "messages": [{"role": "user", "content": "Reply with the word ok."}]})
-        if st == 200 and isinstance(body, dict):
-            cost = (body.get("usage") or {}).get("cost")
-            line(True, f"a live request worked: answered by {body.get('provider') or '?'}, cost {_usd(cost)}")
+        ok = (st == 200 and isinstance(body, dict) and not body.get("error")
+              and isinstance(body.get("choices"), list) and body["choices"])
+        if ok and body.get("provider") == "DeepInfra":
+            use = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+            line(True, f"a live request worked: answered by DeepInfra, cost {_usd(use.get('cost'))}")
+        elif ok:
+            line(False, f"a live request was answered by {body.get('provider') or 'an unnamed host'}, not DeepInfra",
+                 "the route is not pinned as expected: do not run jobs, and report this")
         else:
-            line(False, f"a live request failed (HTTP {st})", error_hint(st, _msg(body)) or None)
+            line(False, f"a live request failed (HTTP {st})",
+                 error_hint(st, _msg(body)) or _msg(body) or "no usable answer came back")
 
     if repo and has_git:
         absr = os.path.abspath(os.path.expanduser(repo))
@@ -707,7 +808,7 @@ def run_job(repo, brief, jobs_dir=None, test_cmd=None, allow=(), cap_usd=0.50, t
     problem, info = key_status(key)
     if problem:
         raise SystemExit(problem)
-    left = info.get("limit_remaining")
+    left = _num(info.get("limit_remaining"))
     if left is not None and left <= 0:
         raise SystemExit(LIMIT_USED_UP)
     if left is not None and left < cap_usd:
@@ -906,8 +1007,15 @@ def run_job(repo, brief, jobs_dir=None, test_cmd=None, allow=(), cap_usd=0.50, t
     problems = upstream_problems(reqs)
     if rc not in (0, None) and not why and not state["steps"] and not problems:
         problems.append("OpenCode stopped before doing anything: see stderr.txt in the job folder")
-    kp, kinfo = key_status(key)
-    key_spend = None if kp else spend_line(kinfo)
+    cost_complete = cost_is_complete(reqs)
+    if not cost_complete:
+        warnings.append("at least one request's cost is unknown: the cost shown is a known subtotal; the bill is at "
+                        "https://openrouter.ai/activity")
+    try:  # optional: a hiccup here must not lose the job's summary or its record
+        kp, kinfo = key_status(key)
+        key_spend = None if kp else spend_line(kinfo)
+    except Exception:
+        key_spend = None
     summary = {
         "job_id": job_id, "job_dir": job_dir, "repo": repo, "base_commit": base, "branch": job["branch"],
         "worktree": work, "model": MODEL, "pin": PIN, "max_output": MAX_OUTPUT, "sandbox": use_sandbox,
@@ -915,7 +1023,7 @@ def run_job(repo, brief, jobs_dir=None, test_cmd=None, allow=(), cap_usd=0.50, t
         "wall_s": round(wall, 1), "steps": state["steps"], "tokens": tokens,
         "cost_usd": round(state["cost"], 6),
         "cost_note": "as reported by OpenCode; OpenRouter's activity page is the bill",
-        "proxy_cost_usd": round(sum(r.get("cost") or 0 for r in reqs), 6),
+        "proxy_cost_usd": round(sum(_num(r.get("cost")) or 0 for r in reqs), 6), "cost_complete": cost_complete,
         "served_by": sorted({p for r in reqs for p in r.get("served_by") or []}),
         "refused_requests": [r.get("refused") for r in reqs if r.get("refused")],
         "files": files, "lines_added": sum(f["added"] for f in files), "lines_removed": sum(f["removed"] for f in files),
@@ -927,8 +1035,10 @@ def run_job(repo, brief, jobs_dir=None, test_cmd=None, allow=(), cap_usd=0.50, t
         "apply": shlex.join(["git", "-C", repo, "apply", "--3way", patch_path]) if patch_path else None,
         "clean": shlex.join([sys.executable, os.path.abspath(__file__), "clean", job_dir]),
     }
+    ledger_warning = record_job(summary)
+    if ledger_warning:
+        warnings.append(ledger_warning)
     _write(os.path.join(job_dir, "summary.json"), json.dumps(summary, indent=2))
-    record_job(summary)
     say(f"[flash] done: {summary['stopped']}, {_usd(summary['proxy_cost_usd'])} billed, {state['steps']} steps")
     return summary
 
@@ -1050,12 +1160,16 @@ def _main(argv=None):
             text = sys.stdin.read()
         else:
             text = getpass.getpass("OpenRouter key (input hidden): ")
-        path, _ = save_key(text, verify=not a.no_verify)
-        msg = f"Saved your OpenRouter key to {_tilde(path)} (only your user can read it)."
-        if a.from_clipboard and not a.keep_clipboard:
-            msg += (" The clipboard was cleared." if clear_clipboard()
-                    else " Clear your clipboard now: it still holds the key.")
-        print(msg + "\n")
+        clip_note = ""
+        if a.from_clipboard and not a.keep_clipboard and KEY_RE.fullmatch((text or "").strip()):
+            # it held a key: clear it whatever happens next (text that is not a key is left alone)
+            clip_note = (" The clipboard was cleared." if clear_clipboard()
+                         else " Clear your clipboard now: it still holds the key.")
+        try:
+            path, _ = save_key(text, verify=not a.no_verify)
+        except SystemExit as e:
+            raise SystemExit(str(e) + ("\n" + clip_note.strip() if clip_note else ""))
+        print(f"Saved your OpenRouter key to {_tilde(path)} (only your user can read it).{clip_note}\n")
         return 1 if doctor(repo=a.repo) else 0
     if a.cmd == "doctor":
         return 1 if doctor(repo=a.repo, key_file=a.key_file, live=a.live) else 0
@@ -1064,6 +1178,8 @@ def _main(argv=None):
         return 0
     if a.cmd == "remove-key":
         p = default_key_file()
+        if os.path.isdir(p) and not os.path.islink(p):
+            raise SystemExit(f"{_tilde(p)} is a folder, not a saved key; nothing was removed")
         if os.path.lexists(p):
             os.remove(p)
             print(f"Removed the saved key ({_tilde(p)}). The key itself works until you delete it at "
@@ -1089,6 +1205,7 @@ def _main(argv=None):
     for p in s["problems"]:
         print("problem:", p)
     print(f"spend: this job {_usd(s['proxy_cost_usd'])} billed" +
+          ("" if s["cost_complete"] else " (a known subtotal: some costs are unknown)") +
           (f"; OpenRouter key: {s['key_spend']}" if s["key_spend"] else ""))
     print("review:", s["patch"])
     print("apply: ", s["apply"])

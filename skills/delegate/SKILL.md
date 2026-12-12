@@ -44,7 +44,8 @@ secrets in tracked files, and never put a key or password in the brief.
 - On macOS, OpenCode and the test command run under `sandbox-exec`: they can write only in the job's
   worktree and its temp and OpenCode folders, cannot read `~/.ssh`, `~/.aws`, `~/.gnupg`,
   `~/.config/gh`, the key's folder and similar, and can connect only to the proxy and OpenCode's own
-  server. On Linux there is no sandbox (the summary says so).
+  server. On Linux there is no sandbox (the summary says so): code run in a job runs with the user's
+  rights and could read the saved key, so use it only on repositories the user trusts.
 - OpenCode's project config is switched off; Flash may run only the test command unless you allow more.
 - A patch that contains the key is not written.
 - Not stopped: the home folder's path (so the user name) can reach the model in tool output, for

@@ -7,8 +7,9 @@ import subprocess
 
 import pytest
 
-import flash_job
-from test_flash_job import FAKE_KEY, FakeOpenRouter, env, git, run  # noqa: F401  (env is a fixture)
+from test_flash_job import FAKE_KEY, FakeOpenRouter, env, git, run  # noqa: F401,I001  (sets the import path; env is a fixture)
+
+import flash_job  # noqa: E402
 
 OTHER_KEY = "sk-or-v1-" + "b" * 64
 
@@ -384,3 +385,225 @@ def test_tiny_costs_are_not_shown_as_zero():
     assert flash_job._usd(0.0000196) == "$0.000020"
     assert flash_job._usd(0.0009) == "$0.0009"
     assert flash_job._usd(0) == "$0.00" and flash_job._usd(15.352) == "$15.35"
+
+
+# ---- Codex review, round 1 (12 Dec) ------------------------------------------------------------------
+
+import http.client  # noqa: E402
+import io  # noqa: E402
+import urllib.error  # noqa: E402
+
+import flash_proxy  # noqa: E402
+
+REAL_GET = flash_job.openrouter_get
+
+
+class StubResponse:
+    def __init__(self, status, body=b"", fail=None):
+        self.status, self.body, self.fail = status, body, fail
+
+    def getcode(self):
+        return self.status
+
+    def read(self, *a):
+        if self.fail:
+            raise self.fail
+        return self.body
+
+    def close(self):
+        pass
+
+
+class StubOpener:
+    def __init__(self, result):
+        self.result = result
+
+    def open(self, req, timeout=None):
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
+
+
+@pytest.fixture
+def api(home, monkeypatch):
+    """The real _api, with the network replaced by a stub opener."""
+    monkeypatch.setattr(flash_job, "openrouter_get", REAL_GET)
+
+    def use(result):
+        monkeypatch.setattr(flash_proxy, "OPENER", StubOpener(result))
+    return use
+
+
+def test_a_two_line_key_file_is_refused_without_showing_it(home):
+    save(home, FAKE_KEY + "\nsomething else")
+    with pytest.raises(SystemExit) as e:
+        flash_job.resolve_key()
+    assert "not an OpenRouter key" in str(e.value) and FAKE_KEY not in str(e.value)
+
+
+def test_a_malformed_key_in_the_environment_is_refused_without_showing_it(home, monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "Bearer " + FAKE_KEY)
+    with pytest.raises(SystemExit) as e:
+        flash_job.resolve_key()
+    assert "OPENROUTER_API_KEY" in str(e.value) and FAKE_KEY not in str(e.value)
+
+
+def test_an_error_that_quotes_the_key_is_redacted(api):
+    api(ValueError(f"Invalid header value b'Bearer {FAKE_KEY}'"))
+    problem, _ = flash_job.key_status(FAKE_KEY)
+    assert problem and FAKE_KEY not in problem
+
+
+def test_an_upstream_body_that_echoes_the_key_is_redacted(api):
+    body = json.dumps({"error": {"message": f"bad key {FAKE_KEY}"}}).encode()
+    api(urllib.error.HTTPError("u", 403, "Forbidden", {}, io.BytesIO(body)))
+    problem, _ = flash_job.key_status(FAKE_KEY)
+    assert "403" in problem and FAKE_KEY not in problem
+
+
+def test_a_cut_off_response_is_not_a_crash(api):
+    api(StubResponse(200, fail=http.client.IncompleteRead(b"{")))
+    problem, _ = flash_job.key_status(FAKE_KEY)
+    assert problem and "cut off" in problem and "internet" not in problem
+
+
+def test_a_non_json_answer_is_not_called_a_connection_problem(api):
+    api(StubResponse(200, b"<html>maintenance</html>"))
+    problem, _ = flash_job.key_status(FAKE_KEY)
+    assert "HTTP 200" in problem and "internet" not in problem
+
+
+def test_a_redirect_is_reported_not_followed(api):
+    api(urllib.error.HTTPError("u", 302, "Found", {"Location": "https://elsewhere.example"}, io.BytesIO(b"")))
+    problem, _ = flash_job.key_status(FAKE_KEY)
+    assert "302" in problem
+
+
+def test_a_failed_save_leaves_no_copy_of_the_key(home):
+    home["keyfile"].mkdir(parents=True)  # a folder where the key file should go
+    with pytest.raises(SystemExit) as e:
+        flash_job.save_key(FAKE_KEY)
+    assert "Nothing was saved" in str(e.value) and FAKE_KEY not in str(e.value)
+    leftovers = [p for p in home["keyfile"].parent.iterdir() if p.name.startswith(".key-")]
+    assert leftovers == []
+
+
+def test_the_ledger_is_not_written_through_a_link(env, tmp_path):
+    d = tmp_path / "config" / "deepseek-flash"
+    d.mkdir(parents=True)
+    target = tmp_path / "precious.txt"
+    target.write_text("keep me\n")
+    (d / "jobs.jsonl").symlink_to(target)
+    s = run(env)
+    assert target.read_text() == "keep me\n"
+    assert any("spend record" in w for w in s["warnings"])
+
+
+def test_a_ledger_that_cannot_be_written_is_reported(env, tmp_path):
+    d = tmp_path / "config" / "deepseek-flash"
+    d.mkdir(parents=True)
+    d.chmod(0o500)
+    try:
+        s = run(env)
+    finally:
+        d.chmod(0o700)
+    assert any("spend record" in w for w in s["warnings"])
+
+
+def test_odd_numbers_from_openrouter_do_not_crash(env, capsys):
+    env["or"].key.update(usage_daily="lots", limit_remaining="0.2", limit="1")
+    s = run(env)  # "0.2" left, below the cap: a warning, not a crash
+    assert any("left on the key" in w for w in s["warnings"])
+    assert "spent today ?" in s["key_spend"]
+    flash_job.main(["usage"])
+    flash_job.doctor()
+    assert "spent today ?" in capsys.readouterr().out
+
+
+def test_the_live_check_needs_a_real_answer_from_deepinfra(home, capsys, monkeypatch):
+    save(home)
+    for answer, want in [({}, "failed"), ({"error": {"message": "nope"}}, "failed"),
+                         ({"choices": [{}], "provider": "Elsewhere", "usage": "x"}, "not DeepInfra")]:
+        monkeypatch.setattr(flash_job, "openrouter_post", lambda *a, _r=answer, **k: (200, _r))
+        n, out = _doctor(capsys, live=True)
+        assert n >= 1 and want in out and "live request worked" not in out
+
+
+def test_unknown_costs_are_flagged_not_counted_as_known(env, monkeypatch, capsys):
+    real_snapshot = flash_job._snapshot
+
+    def snap(job, name):
+        with open(os.path.join(os.path.dirname(job["private"]), "proxy.jsonl"), "a") as f:
+            f.write(json.dumps({"method": "POST", "status": 599, "error": "connection reset"}) + "\n")
+        return real_snapshot(job, name)
+    monkeypatch.setattr(flash_job, "_snapshot", snap)
+    s = run(env)
+    assert s["cost_complete"] is False
+    assert not any("keep the cost known" in p for p in s["problems"])
+    assert any("unknown" in w for w in s["warnings"])
+    flash_job.main(["usage"])
+    assert "some costs unknown" in capsys.readouterr().out
+
+
+def test_usage_skips_malformed_ledger_lines(home, capsys):
+    d = home["keyfile"].parent
+    d.mkdir(parents=True)
+    good = json.dumps({"date": __import__("time").strftime("%Y-%m-%d"), "cost_usd": 0.01,
+                       "tokens": {"input": 10, "output": 5}})
+    (d / "jobs.jsonl").write_text("\n".join(["null", "[]", "not json", json.dumps({"cost_usd": "x", "tokens": 3}),
+                                             good]) + "\n")
+    flash_job.main(["usage"])
+    out = capsys.readouterr().out
+    assert "today: 1 job, $0.01" in out and "skipped" in out
+
+
+def test_usage_says_when_the_ledger_cannot_be_read(home, capsys):
+    d = home["keyfile"].parent
+    d.mkdir(parents=True)
+    (d / "jobs.jsonl").write_text("{}\n")
+    (d / "jobs.jsonl").chmod(0)
+    try:
+        flash_job.main(["usage"])
+    finally:
+        (d / "jobs.jsonl").chmod(0o600)
+    assert "Could not read the spend record" in capsys.readouterr().out
+
+
+def test_a_folder_at_the_saved_key_path_is_reported_not_skipped(home, monkeypatch, capsys):
+    home["keyfile"].mkdir(parents=True)
+    monkeypatch.setenv("OPENROUTER_API_KEY", OTHER_KEY)
+    with pytest.raises(SystemExit) as e:
+        flash_job.resolve_key()
+    assert "openrouter-key" in str(e.value) and OTHER_KEY not in str(e.value)
+    with pytest.raises(SystemExit, match="folder"):
+        flash_job.main(["remove-key"])
+    flash_job.main(["usage"])
+    assert "openrouter-key" in capsys.readouterr().out
+
+
+def test_the_clipboard_is_cleared_even_when_the_key_is_rejected(home, monkeypatch):
+    home["or"].status["/api/v1/key"] = 401
+    monkeypatch.setattr(flash_job, "read_clipboard", lambda: FAKE_KEY)
+    cleared = []
+    monkeypatch.setattr(flash_job, "clear_clipboard", lambda: cleared.append(1) or True)
+    with pytest.raises(SystemExit) as e:
+        flash_job.main(["setup", "--from-clipboard"])
+    assert cleared and "clipboard was cleared" in str(e.value)
+
+
+def test_reading_the_clipboard_tries_the_next_tool_when_one_fails(monkeypatch):
+    monkeypatch.setattr(flash_job.shutil, "which", lambda name: name if name in ("wl-paste", "xclip") else None)
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd[0])
+        return subprocess.CompletedProcess(cmd, 1 if cmd[0] == "wl-paste" else 0, stdout=FAKE_KEY, stderr="")
+    monkeypatch.setattr(flash_job.subprocess, "run", fake_run)
+    assert flash_job.read_clipboard() == FAKE_KEY and calls == ["wl-paste", "xclip"]
+
+
+def test_without_a_sandbox_the_check_warns_the_saved_key_is_readable(home, capsys, monkeypatch):
+    save(home)
+    monkeypatch.setattr(flash_job.sys, "platform", "linux")
+    n, out = _doctor(capsys)
+    assert "could read your saved key" in out

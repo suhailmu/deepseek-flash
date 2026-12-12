@@ -2,8 +2,8 @@
 
 Claude leads, DeepSeek V4.1 Flash types. This Claude Code plugin lets Claude hand a bounded coding job
 (tests for a module, a bug fix with a reproduction, a mechanical refactor) to DeepSeek V4.1 Flash, then
-review the patch before anything is applied. Flash runs in a throwaway git worktree, in a sandbox, with
-a cost cap, and never sees your OpenRouter key.
+review the patch before anything is applied. Flash runs in a throwaway git worktree with a cost cap. On
+macOS it also runs in a sandbox, and neither Flash nor the code it runs can read your OpenRouter key.
 
 A typical small job costs well under a cent; a real change in a 47,000-line C++/Swift app cost about
 6 cents on average.
@@ -32,8 +32,8 @@ Setup checks everything and walks you through what is missing. You will need:
   chat.**
 - **OpenCode 2.5.1,** the agent Flash works through: `npm install -g @opencode/cli@2.5.1` (needs
   Node.js). Setup offers to install it.
-- **macOS** (jobs run in a sandbox) or **Linux** (no sandbox: jobs run with your rights). Python 3.9+
-  and git.
+- **macOS** (jobs run in a sandbox) or **Linux** (no sandbox: jobs run with your rights and could read
+  the saved key). Python 3.9+ and git.
 
 ## Use
 
@@ -59,6 +59,8 @@ How a job is contained:
   and stops at the job's cost cap (default $0.50).
 - **On macOS, a sandbox:** OpenCode and your tests can write only inside the job's worktree, cannot
   read `~/.ssh`, `~/.aws`, the key's folder and similar, and can connect only to the local proxy.
+- **On Linux, no sandbox:** OpenCode and your tests run with your rights, so code they run could read
+  your saved key and your files. Use it only on repositories you trust.
 - **Your files:** the job works in a new git worktree at HEAD. Your checkout is untouched until
   Claude applies the patch.
 - **Not covered:** your home folder's path (so your user name) can reach the model in tool output,

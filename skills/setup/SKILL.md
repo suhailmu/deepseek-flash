@@ -46,7 +46,8 @@ python3 "${CLAUDE_PLUGIN_ROOT}/skills/delegate/flash_job.py"
 
 ## Notes
 
-- On macOS, jobs run in a sandbox. On Linux they run with the user's rights, and the check says so.
+- On macOS, jobs run in a sandbox. On Linux they run with the user's rights, and code they run could read
+  the saved key; the check says so.
 - Windows is not supported (WSL works as Linux).
 - A key in `OPENROUTER_API_KEY` also works, but the check warns: code run in a job could read it from
-  the process list. The saved key is the safer choice.
+  the process list. On macOS the saved key is the safer choice.
