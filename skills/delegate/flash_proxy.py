@@ -43,6 +43,7 @@ def make_server(real_key, dummy, log_path, port=0, cap_usd=0.40, allowed_models=
     one_at_a_time = threading.Lock()  # POSTs run one by one, so the cap can be passed by one request only
     spent = [0.0]
     halted = [None]
+    inflight = [0]  # POSTs sent upstream whose cost is not yet recorded
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"  # close-delimited responses: simple and safe for streaming
@@ -117,7 +118,13 @@ def make_server(real_key, dummy, log_path, port=0, cap_usd=0.40, allowed_models=
                     return
             if method == "POST":
                 with one_at_a_time:
-                    self._forward(method, body, rec, t0)
+                    with lock:
+                        inflight[0] += 1
+                    try:
+                        self._forward(method, body, rec, t0)
+                    finally:
+                        with lock:
+                            inflight[0] -= 1
             else:
                 self._forward(method, body, rec, t0)
 
@@ -205,4 +212,5 @@ def make_server(real_key, dummy, log_path, port=0, cap_usd=0.40, allowed_models=
 
     srv = S(("127.0.0.1", port), H)
     srv.spent = spent
+    srv.inflight = inflight
     return srv

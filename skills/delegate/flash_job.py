@@ -155,6 +155,17 @@ def _redact(text, key):
     return text.replace(key, "[REDACTED]") if key and isinstance(text, str) else text
 
 
+def _redact_json(v, key):
+    """Redact the key in every string of decoded JSON (an escaped key only appears after decoding)."""
+    if isinstance(v, str):
+        return _redact(v, key)
+    if isinstance(v, list):
+        return [_redact_json(x, key) for x in v]
+    if isinstance(v, dict):
+        return {_redact(k, key): _redact_json(x, key) for k, x in v.items()}
+    return v
+
+
 def _api(method, path, key=None, body=None, timeout=20):
     """(HTTP status, JSON body). Status 0 only when no answer came; an unreadable answer keeps its status.
     The key never appears in what this returns, even if an error message or the server quotes it."""
@@ -183,8 +194,7 @@ def _api(method, path, key=None, body=None, timeout=20):
         except Exception:
             pass
     try:
-        text = _redact((raw or b"null").decode("utf-8", "replace"), key)
-        return status, json.loads(text)
+        return status, _redact_json(json.loads((raw or b"null").decode("utf-8", "replace")), key)
     except ValueError:
         return status, {"error": "OpenRouter's answer was not JSON"}
 
@@ -204,7 +214,7 @@ def _num(x):
         return None
     try:
         v = float(x)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return v if math.isfinite(v) else None
 
@@ -325,7 +335,7 @@ def read_clipboard():
             except (OSError, subprocess.TimeoutExpired):
                 continue
             if r.returncode == 0:
-                return r.stdout
+                return r.stdout, cmd[0]
     how = ("From your own terminal, pipe the key in instead: <a command that prints the key> | "
            "python3 flash_job.py setup --stdin")
     if tried:
@@ -333,10 +343,12 @@ def read_clipboard():
     raise SystemExit(f"No clipboard tool found (pbpaste, wl-paste, xclip or xsel). {how}")
 
 
-def clear_clipboard():
-    for cmd in CLIP_READ:
-        w = CLIP_CLEAR[cmd[0]]
-        if shutil.which(cmd[0]) and shutil.which(w[0]):
+def clear_clipboard(tool=None):
+    """Empty the clipboard that `tool` (the one read_clipboard used) belongs to."""
+    tools = [tool] if tool else [c[0] for c in CLIP_READ if shutil.which(c[0])]
+    for t in tools:
+        w = CLIP_CLEAR.get(t)
+        if w and shutil.which(w[0]):
             try:
                 return subprocess.run(w, input="", text=True, capture_output=True, timeout=10).returncode == 0
             except (OSError, subprocess.TimeoutExpired):
@@ -496,7 +508,9 @@ def doctor(repo=None, key_file=None, live=False, out=print):
                  f"if jobs fail, install the tested version: npm install -g @opencode/cli@{TESTED_OPENCODE}")
     if sys.platform == "darwin":
         sb = bool(shutil.which("sandbox-exec"))
-        line(True if sb else None, "sandbox: macOS sandbox-exec" if sb else "sandbox-exec not found: jobs would run unconfined")
+        line(True if sb else None, "sandbox: macOS sandbox-exec" if sb else
+             "sandbox-exec not found: jobs would run unconfined, and code they run could read your saved key",
+             None if sb else "use it only on repositories you trust")
     else:
         line(None, "no sandbox on this system: OpenCode and the tests run with your user's rights, and code they "
                    "run could read your saved key", "use it only on repositories you trust")
@@ -569,8 +583,11 @@ def doctor(repo=None, key_file=None, live=False, out=print):
         st, body = openrouter_post("/api/v1/chat/completions", key, {
             "model": MODEL, "provider": PIN, "max_tokens": 64, "usage": {"include": True},
             "messages": [{"role": "user", "content": "Reply with the word ok."}]})
-        ok = (st == 200 and isinstance(body, dict) and not body.get("error")
-              and isinstance(body.get("choices"), list) and body["choices"])
+        ch = body.get("choices") if isinstance(body, dict) else None
+        msg = ch[0].get("message") if isinstance(ch, list) and ch and isinstance(ch[0], dict) else None
+        said = isinstance(msg, dict) and any(isinstance(msg.get(k), str) and msg[k].strip()
+                                             for k in ("content", "reasoning"))
+        ok = st == 200 and not body.get("error") and said
         if ok and body.get("provider") == "DeepInfra":
             use = body.get("usage") if isinstance(body.get("usage"), dict) else {}
             line(True, f"a live request worked: answered by DeepInfra, cost {_usd(use.get('cost'))}")
@@ -957,6 +974,10 @@ def run_job(repo, brief, jobs_dir=None, test_cmd=None, allow=(), cap_usd=0.50, t
         srv.shutdown()
         srv.server_close()
 
+    end = time.time() + max(2, kill_grace_s)  # a request still streaming has not logged its cost yet
+    while srv.inflight[0] and time.time() < end:
+        time.sleep(0.05)
+    inflight_left = srv.inflight[0]
     patch, text, files, g = _snapshot(jg, "change")
     existed = set(_git(work, "ls-tree", "-r", "-z", "--name-only", base, git_dir=job["admin"]).stdout.split("\0"))
     tests_edited, tests_extended = [], []
@@ -1007,7 +1028,7 @@ def run_job(repo, brief, jobs_dir=None, test_cmd=None, allow=(), cap_usd=0.50, t
     problems = upstream_problems(reqs)
     if rc not in (0, None) and not why and not state["steps"] and not problems:
         problems.append("OpenCode stopped before doing anything: see stderr.txt in the job folder")
-    cost_complete = cost_is_complete(reqs)
+    cost_complete = cost_is_complete(reqs) and not inflight_left
     if not cost_complete:
         warnings.append("at least one request's cost is unknown: the cost shown is a known subtotal; the bill is at "
                         "https://openrouter.ai/activity")
@@ -1154,8 +1175,9 @@ def _main(argv=None):
     c.add_argument("job_dir")
     a = ap.parse_args(argv)
     if a.cmd == "setup":
+        tool = None
         if a.from_clipboard:
-            text = read_clipboard()
+            text, tool = read_clipboard()
         elif a.stdin or not sys.stdin.isatty():
             text = sys.stdin.read()
         else:
@@ -1163,7 +1185,7 @@ def _main(argv=None):
         clip_note = ""
         if a.from_clipboard and not a.keep_clipboard and KEY_RE.fullmatch((text or "").strip()):
             # it held a key: clear it whatever happens next (text that is not a key is left alone)
-            clip_note = (" The clipboard was cleared." if clear_clipboard()
+            clip_note = (" The clipboard was cleared." if clear_clipboard(tool)
                          else " Clear your clipboard now: it still holds the key.")
         try:
             path, _ = save_key(text, verify=not a.no_verify)

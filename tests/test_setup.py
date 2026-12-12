@@ -82,9 +82,9 @@ def test_a_missing_or_empty_key_file_is_named(home, tmp_path):
 # ---- saving the key ---------------------------------------------------------------------------------
 
 def test_setup_saves_the_key_privately_and_never_prints_it(home, capsys, monkeypatch):
-    monkeypatch.setattr(flash_job, "read_clipboard", lambda: "  " + FAKE_KEY + "\n")
+    monkeypatch.setattr(flash_job, "read_clipboard", lambda: ("  " + FAKE_KEY + "\n", "pbpaste"))
     cleared = []
-    monkeypatch.setattr(flash_job, "clear_clipboard", lambda: cleared.append(1) or True)
+    monkeypatch.setattr(flash_job, "clear_clipboard", lambda tool=None: cleared.append(tool) or True)
     flash_job.main(["setup", "--from-clipboard"])
     out = capsys.readouterr()
     assert FAKE_KEY not in out.out + out.err
@@ -97,7 +97,7 @@ def test_setup_saves_the_key_privately_and_never_prints_it(home, capsys, monkeyp
 
 def test_setup_refuses_text_that_is_not_a_key_and_does_not_echo_it(home, capsys, monkeypatch):
     secret = "my bank password 12345"
-    monkeypatch.setattr(flash_job, "read_clipboard", lambda: secret)
+    monkeypatch.setattr(flash_job, "read_clipboard", lambda: (secret, "pbpaste"))
     with pytest.raises(SystemExit) as e:
         flash_job.main(["setup", "--from-clipboard"])
     assert "not an OpenRouter key" in str(e.value) and secret not in str(e.value)
@@ -107,8 +107,8 @@ def test_setup_refuses_text_that_is_not_a_key_and_does_not_echo_it(home, capsys,
 
 def test_setup_does_not_save_a_key_openrouter_rejects(home, monkeypatch):
     home["or"].status["/api/v1/key"] = 401
-    monkeypatch.setattr(flash_job, "read_clipboard", lambda: FAKE_KEY)
-    monkeypatch.setattr(flash_job, "clear_clipboard", lambda: True)
+    monkeypatch.setattr(flash_job, "read_clipboard", lambda: (FAKE_KEY, "pbpaste"))
+    monkeypatch.setattr(flash_job, "clear_clipboard", lambda tool=None: True)
     with pytest.raises(SystemExit) as e:
         flash_job.main(["setup", "--from-clipboard"])
     assert "does not recognise this key" in str(e.value) and "Nothing was saved" in str(e.value)
@@ -130,8 +130,8 @@ def test_setup_with_nothing_to_read_says_what_to_do(home, monkeypatch):
 
 def test_replacing_a_saved_key(home, monkeypatch):
     save(home, OTHER_KEY)
-    monkeypatch.setattr(flash_job, "read_clipboard", lambda: FAKE_KEY)
-    monkeypatch.setattr(flash_job, "clear_clipboard", lambda: True)
+    monkeypatch.setattr(flash_job, "read_clipboard", lambda: (FAKE_KEY, "pbpaste"))
+    monkeypatch.setattr(flash_job, "clear_clipboard", lambda tool=None: True)
     flash_job.main(["setup", "--from-clipboard"])
     assert home["keyfile"].read_text().strip() == FAKE_KEY
 
@@ -523,7 +523,7 @@ def test_odd_numbers_from_openrouter_do_not_crash(env, capsys):
 def test_the_live_check_needs_a_real_answer_from_deepinfra(home, capsys, monkeypatch):
     save(home)
     for answer, want in [({}, "failed"), ({"error": {"message": "nope"}}, "failed"),
-                         ({"choices": [{}], "provider": "Elsewhere", "usage": "x"}, "not DeepInfra")]:
+                         ({"choices": [{"message": {"content": "ok"}}], "provider": "Elsewhere", "usage": "x"}, "not DeepInfra")]:
         monkeypatch.setattr(flash_job, "openrouter_post", lambda *a, _r=answer, **k: (200, _r))
         n, out = _doctor(capsys, live=True)
         assert n >= 1 and want in out and "live request worked" not in out
@@ -583,9 +583,9 @@ def test_a_folder_at_the_saved_key_path_is_reported_not_skipped(home, monkeypatc
 
 def test_the_clipboard_is_cleared_even_when_the_key_is_rejected(home, monkeypatch):
     home["or"].status["/api/v1/key"] = 401
-    monkeypatch.setattr(flash_job, "read_clipboard", lambda: FAKE_KEY)
+    monkeypatch.setattr(flash_job, "read_clipboard", lambda: (FAKE_KEY, "pbpaste"))
     cleared = []
-    monkeypatch.setattr(flash_job, "clear_clipboard", lambda: cleared.append(1) or True)
+    monkeypatch.setattr(flash_job, "clear_clipboard", lambda tool=None: cleared.append(tool) or True)
     with pytest.raises(SystemExit) as e:
         flash_job.main(["setup", "--from-clipboard"])
     assert cleared and "clipboard was cleared" in str(e.value)
@@ -599,7 +599,7 @@ def test_reading_the_clipboard_tries_the_next_tool_when_one_fails(monkeypatch):
         calls.append(cmd[0])
         return subprocess.CompletedProcess(cmd, 1 if cmd[0] == "wl-paste" else 0, stdout=FAKE_KEY, stderr="")
     monkeypatch.setattr(flash_job.subprocess, "run", fake_run)
-    assert flash_job.read_clipboard() == FAKE_KEY and calls == ["wl-paste", "xclip"]
+    assert flash_job.read_clipboard() == (FAKE_KEY, "xclip") and calls == ["wl-paste", "xclip"]
 
 
 def test_without_a_sandbox_the_check_warns_the_saved_key_is_readable(home, capsys, monkeypatch):
@@ -607,3 +607,124 @@ def test_without_a_sandbox_the_check_warns_the_saved_key_is_readable(home, capsy
     monkeypatch.setattr(flash_job.sys, "platform", "linux")
     n, out = _doctor(capsys)
     assert "could read your saved key" in out
+
+
+# ---- Codex review, round 2 (12 Dec) ------------------------------------------------------------------
+
+def test_a_json_escaped_key_in_an_answer_is_redacted(api):
+    escaped = "".join(f"\\u{ord(c):04x}" for c in FAKE_KEY)  # the key, written as JSON escapes
+    body = ('{"error": {"message": "bad key ' + escaped + '"}}').encode()
+    api(urllib.error.HTTPError("u", 403, "Forbidden", {}, io.BytesIO(body)))
+    problem, _ = flash_job.key_status(FAKE_KEY)
+    assert "403" in problem and FAKE_KEY not in problem and "[REDACTED]" in problem
+
+
+def test_the_clipboard_tool_that_supplied_the_key_is_the_one_cleared(monkeypatch):
+    have = {"wl-paste", "wl-copy", "xclip"}
+    monkeypatch.setattr(flash_job.shutil, "which", lambda name: name if name in have else None)
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd[0])
+        return subprocess.CompletedProcess(cmd, 1 if cmd[0] == "wl-paste" else 0, stdout=FAKE_KEY, stderr="")
+    monkeypatch.setattr(flash_job.subprocess, "run", fake_run)
+    text, tool = flash_job.read_clipboard()
+    assert text == FAKE_KEY and tool == "xclip"
+    assert flash_job.clear_clipboard(tool) is True
+    assert calls == ["wl-paste", "xclip", "xclip"]  # xclip read it, so xclip is cleared (not wl-copy)
+
+
+def test_a_request_still_running_when_the_job_ends_marks_the_cost_unknown(env, monkeypatch):
+    real = flash_job.flash_proxy.make_server
+
+    def make(*a, **k):
+        srv = real(*a, **k)
+        srv.inflight[0] = 1  # as if a request were still streaming when the job stopped
+        return srv
+    monkeypatch.setattr(flash_job.flash_proxy, "make_server", make)
+    s = run(env, kill_grace_s=0)
+    assert s["cost_complete"] is False
+
+
+def test_the_proxy_counts_requests_in_flight(tmp_path, monkeypatch):
+    import threading
+    import time as _t
+    gate = threading.Event()
+
+    class Slow:
+        def open(self, req, timeout=None):
+            gate.wait(5)
+            return StubResponse(200, b'{"usage": {"cost": 0.001}, "provider": "DeepInfra"}')
+    monkeypatch.setattr(flash_proxy, "OPENER", Slow())
+    srv = flash_proxy.make_server(FAKE_KEY, "dummy-token", str(tmp_path / "p.jsonl"), allowed_models={"m"},
+                                  required_pin={"order": ["x"]})
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+
+    def post():
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/chat/completions",
+                                     data=json.dumps({"model": "m", "provider": {"order": ["x"]}}).encode(),
+                                     headers={"Authorization": "Bearer dummy-token", "Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception:
+            pass
+    t = threading.Thread(target=post)
+    t.start()
+    for _ in range(100):
+        if srv.inflight[0]:
+            break
+        _t.sleep(0.02)
+    assert srv.inflight[0] == 1
+    gate.set()
+    t.join(10)
+    for _ in range(100):
+        if not srv.inflight[0]:
+            break
+        _t.sleep(0.02)
+    srv.shutdown()
+    srv.server_close()
+    assert srv.inflight[0] == 0
+
+
+import urllib.request  # noqa: E402
+
+
+def test_the_live_check_needs_a_usable_answer_even_from_deepinfra(home, capsys, monkeypatch):
+    save(home)
+    for answer in ({"provider": "DeepInfra", "choices": [{}]},
+                   {"provider": "DeepInfra", "choices": [{"message": "x"}]},
+                   {"provider": "DeepInfra", "choices": [{"message": {"content": "", "reasoning": None}}]}):
+        monkeypatch.setattr(flash_job, "openrouter_post", lambda *a, _r=answer, **k: (200, _r))
+        n, out = _doctor(capsys, live=True)
+        assert n >= 1 and "live request worked" not in out
+    good = {"provider": "DeepInfra", "choices": [{"message": {"content": "ok"}}], "usage": {"cost": 1.7e-05}}
+    monkeypatch.setattr(flash_job, "openrouter_post", lambda *a, **k: (200, good))
+    n, out = _doctor(capsys, live=True)
+    assert n == 0 and "live request worked" in out
+
+
+def test_a_mac_without_sandbox_exec_warns_the_saved_key_is_readable(home, capsys, monkeypatch):
+    save(home)
+    real = flash_job.shutil.which
+    monkeypatch.setattr(flash_job.sys, "platform", "darwin")
+    monkeypatch.setattr(flash_job.shutil, "which", lambda name: None if name == "sandbox-exec" else real(name))
+    n, out = _doctor(capsys)
+    assert "could read your saved key" in out
+
+
+def test_huge_numbers_do_not_crash():
+    assert flash_job._num(10 ** 400) is None and flash_job._usd(10 ** 400) == "?"
+
+
+def test_a_failed_replace_removes_the_temporary_key_and_keeps_the_old_one(home, monkeypatch):
+    save(home, OTHER_KEY)
+
+    def fail(src, dst):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(flash_job.os, "replace", fail)
+    with pytest.raises(SystemExit) as e:
+        flash_job.save_key(FAKE_KEY)
+    assert "Nothing was saved" in str(e.value) and FAKE_KEY not in str(e.value)
+    assert [p.name for p in home["keyfile"].parent.iterdir() if p.name.startswith(".key-")] == []
+    assert home["keyfile"].read_text().strip() == OTHER_KEY

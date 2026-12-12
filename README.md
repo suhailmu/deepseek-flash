@@ -3,7 +3,7 @@
 Claude leads, DeepSeek V4.1 Flash types. This Claude Code plugin lets Claude hand a bounded coding job
 (tests for a module, a bug fix with a reproduction, a mechanical refactor) to DeepSeek V4.1 Flash, then
 review the patch before anything is applied. Flash runs in a throwaway git worktree with a cost cap. On
-macOS it also runs in a sandbox, and neither Flash nor the code it runs can read your OpenRouter key.
+macOS it also runs in a sandbox, where neither Flash nor the code it runs can read your saved OpenRouter key.
 
 A typical small job costs well under a cent; a real change in a 47,000-line C++/Swift app cost about
 6 cents on average.
@@ -57,7 +57,8 @@ How a job is contained:
 - **The key:** it stays in the job runner. OpenCode gets a one-time dummy token and talks to a local
   proxy, which holds the key, admits only DeepSeek V4.1 Flash on DeepInfra, never follows a redirect
   and stops at the job's cost cap (default $0.50).
-- **On macOS, a sandbox:** OpenCode and your tests can write only inside the job's worktree, cannot
+- **On macOS, a sandbox** (`sandbox-exec`; the setup check warns if it is missing, and the key is then
+  as exposed as on Linux): OpenCode and your tests can write only inside the job's worktree, cannot
   read `~/.ssh`, `~/.aws`, the key's folder and similar, and can connect only to the local proxy.
 - **On Linux, no sandbox:** OpenCode and your tests run with your rights, so code they run could read
   your saved key and your files. Use it only on repositories you trust.
