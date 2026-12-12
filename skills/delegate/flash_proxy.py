@@ -43,7 +43,8 @@ def make_server(real_key, dummy, log_path, port=0, cap_usd=0.40, allowed_models=
     one_at_a_time = threading.Lock()  # POSTs run one by one, so the cap can be passed by one request only
     spent = [0.0]
     halted = [None]
-    inflight = [0]  # POSTs sent upstream whose cost is not yet recorded
+    inflight = [0]  # POSTs received (queued or upstream) whose cost is not yet recorded
+    closed = [None]  # set when the job ends: nothing more is sent upstream
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"  # close-delimited responses: simple and safe for streaming
@@ -117,20 +118,22 @@ def make_server(real_key, dummy, log_path, port=0, cap_usd=0.40, allowed_models=
                     self.wfile.write(b'{"error":{"message":"refused by flash_job proxy: model or host not allowed"}}')
                     return
             if method == "POST":
-                with one_at_a_time:
-                    with lock:
-                        inflight[0] += 1
-                    try:
+                with lock:  # counted from arrival, so a request queued behind another is never missed
+                    inflight[0] += 1
+                try:
+                    with one_at_a_time:
                         self._forward(method, body, rec, t0)
-                    finally:
-                        with lock:
-                            inflight[0] -= 1
+                finally:
+                    with lock:
+                        inflight[0] -= 1
             else:
                 self._forward(method, body, rec, t0)
 
         def _forward(self, method, body, rec, t0):
-            if method == "POST" and (spent[0] >= cap_usd or halted[0]):
-                rec.update(status=402, refused=halted[0] or f"per-run cap ${cap_usd} reached")
+            with lock:
+                stop = closed[0] or halted[0]
+            if method == "POST" and (spent[0] >= cap_usd or stop):
+                rec.update(status=402, refused=stop or f"per-run cap ${cap_usd} reached")
                 self._record(rec)
                 self.send_response(402); self.send_header("Content-Type", "application/json"); self.end_headers()
                 self.wfile.write(b'{"error":{"message":"flash_job spending cap reached"}}')
@@ -213,4 +216,10 @@ def make_server(real_key, dummy, log_path, port=0, cap_usd=0.40, allowed_models=
     srv = S(("127.0.0.1", port), H)
     srv.spent = spent
     srv.inflight = inflight
+
+    def stop_forwarding():
+        """After this, every request not yet sent upstream is refused (402), so none can be billed unseen."""
+        with lock:
+            closed[0] = "the job had ended"
+    srv.stop_forwarding = stop_forwarding
     return srv

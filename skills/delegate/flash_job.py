@@ -587,7 +587,7 @@ def doctor(repo=None, key_file=None, live=False, out=print):
         msg = ch[0].get("message") if isinstance(ch, list) and ch and isinstance(ch[0], dict) else None
         said = isinstance(msg, dict) and any(isinstance(msg.get(k), str) and msg[k].strip()
                                              for k in ("content", "reasoning"))
-        ok = st == 200 and not body.get("error") and said
+        ok = st == 200 and isinstance(body, dict) and not body.get("error") and said
         if ok and body.get("provider") == "DeepInfra":
             use = body.get("usage") if isinstance(body.get("usage"), dict) else {}
             line(True, f"a live request worked: answered by DeepInfra, cost {_usd(use.get('cost'))}")
@@ -972,6 +972,7 @@ def run_job(repo, brief, jobs_dir=None, test_cmd=None, allow=(), cap_usd=0.50, t
             except subprocess.TimeoutExpired:
                 pass
         srv.shutdown()
+        srv.stop_forwarding()  # a request still queued is refused, never sent
         srv.server_close()
 
     end = time.time() + max(2, kill_grace_s)  # a request still streaming has not logged its cost yet

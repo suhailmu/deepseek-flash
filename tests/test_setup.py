@@ -728,3 +728,102 @@ def test_a_failed_replace_removes_the_temporary_key_and_keeps_the_old_one(home, 
     assert "Nothing was saved" in str(e.value) and FAKE_KEY not in str(e.value)
     assert [p.name for p in home["keyfile"].parent.iterdir() if p.name.startswith(".key-")] == []
     assert home["keyfile"].read_text().strip() == OTHER_KEY
+
+
+# ---- Codex review, round 3 (12 Dec) ------------------------------------------------------------------
+
+class Upstream:
+    """A billed upstream answer, as the proxy streams it."""
+    status = 200
+    headers = {"Content-Type": "application/json"}
+
+    def __init__(self, body=b'{"usage": {"cost": 0.001}, "provider": "DeepInfra"}'):
+        self.left = body
+
+    def read(self, n=-1):
+        chunk, self.left = self.left, b""
+        return chunk
+
+    def close(self):
+        pass
+
+
+def _proxy(tmp_path, opener, monkeypatch):
+    import threading
+    monkeypatch.setattr(flash_proxy, "OPENER", opener)
+    srv = flash_proxy.make_server(FAKE_KEY, "dummy-token", str(tmp_path / "p.jsonl"), allowed_models={"m"},
+                                  required_pin={"order": ["x"]})
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def _post(srv, out):
+    req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/api/v1/chat/completions",
+                                 data=json.dumps({"model": "m", "provider": {"order": ["x"]}}).encode(),
+                                 headers={"Authorization": "Bearer dummy-token", "Content-Type": "application/json"})
+    try:
+        out.append(urllib.request.urlopen(req, timeout=10).status)
+    except urllib.error.HTTPError as e:
+        out.append(e.code)
+    except Exception as e:
+        out.append(repr(e))
+
+
+def _until(cond, s=5):
+    import time as _t
+    end = _t.time() + s
+    while not cond() and _t.time() < end:
+        _t.sleep(0.02)
+    return cond()
+
+
+def test_a_queued_request_is_counted_and_never_sent_once_the_job_ends(tmp_path, monkeypatch):
+    import threading
+    gate, sent = threading.Event(), []
+
+    class Slow:
+        def open(self, req, timeout=None):
+            sent.append(1)
+            gate.wait(5)
+            return Upstream()
+    srv = _proxy(tmp_path, Slow(), monkeypatch)
+    results = []
+    a = threading.Thread(target=_post, args=(srv, results))
+    a.start()
+    assert _until(lambda: sent)  # A is upstream
+    b = threading.Thread(target=_post, args=(srv, results))
+    b.start()
+    assert _until(lambda: srv.inflight[0] == 2)  # B is queued behind A, and counted
+    srv.shutdown()
+    srv.stop_forwarding()
+    gate.set()
+    a.join(10)
+    b.join(10)
+    srv.server_close()
+    assert len(sent) == 1  # B was never sent upstream
+    assert sorted(map(str, results)) == ["200", "402"], results
+    assert srv.inflight[0] == 0
+
+
+def test_a_request_after_the_job_ends_is_refused_without_being_sent(tmp_path, monkeypatch):
+    sent = []
+
+    class Fast:
+        def open(self, req, timeout=None):
+            sent.append(1)
+            return Upstream()
+    srv = _proxy(tmp_path, Fast(), monkeypatch)
+    srv.stop_forwarding()
+    results = []
+    _post(srv, results)
+    srv.shutdown()
+    srv.server_close()
+    assert results == [402] and sent == []
+
+
+def test_the_live_check_survives_an_answer_that_is_not_an_object(home, capsys, monkeypatch):
+    save(home)
+    for answer in (None, [], "ok", 5):
+        monkeypatch.setattr(flash_job, "openrouter_post", lambda *a, _r=answer, **k: (200, _r))
+        n, out = _doctor(capsys, live=True)
+        assert n >= 1 and "live request failed" in out
