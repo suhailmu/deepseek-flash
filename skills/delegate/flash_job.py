@@ -175,7 +175,8 @@ def openrouter_post(path, key, body, timeout=60):
 def _usd(x):
     if x is None:
         return "?"
-    return f"${x:.4f}" if 0 < abs(x) < 0.01 else f"${x:.2f}"
+    a = abs(x)
+    return f"${x:.6f}" if 0 < a < 0.0001 else f"${x:.4f}" if 0 < a < 0.01 else f"${x:.2f}"
 
 
 def _k(n):

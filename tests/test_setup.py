@@ -378,3 +378,9 @@ def test_the_cli_turns_a_failing_git_command_into_a_message(env, monkeypatch, tm
     brief.write_text("x")
     with pytest.raises(SystemExit, match="git command failed.*disk full"):
         flash_job.main(["run", "--repo", env["repo"], "--brief", str(brief), "--jobs-dir", env["jobs"]])
+
+
+def test_tiny_costs_are_not_shown_as_zero():
+    assert flash_job._usd(0.0000196) == "$0.000020"
+    assert flash_job._usd(0.0009) == "$0.0009"
+    assert flash_job._usd(0) == "$0.00" and flash_job._usd(15.352) == "$15.35"
