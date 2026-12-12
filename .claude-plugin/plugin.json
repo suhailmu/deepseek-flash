@@ -1,0 +1,18 @@
+{
+  "name": "deepseek-flash",
+  "version": "0.1.0",
+  "description": "Hand bounded coding jobs from Claude Code to DeepSeek V4.1 Flash (through OpenRouter, pinned to DeepInfra), in a sandboxed git worktree with a cost cap. Claude reviews the patch before anything is applied.",
+  "author": {
+    "name": "suhailmu"
+  },
+  "homepage": "https://github.com/suhailmu/deepseek-flash",
+  "repository": "https://github.com/suhailmu/deepseek-flash",
+  "license": "MIT",
+  "keywords": [
+    "deepseek",
+    "openrouter",
+    "opencode",
+    "delegation",
+    "cost"
+  ]
+}

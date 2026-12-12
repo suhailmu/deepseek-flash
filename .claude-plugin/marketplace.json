@@ -1,0 +1,14 @@
+{
+  "name": "deepseek-flash",
+  "owner": {
+    "name": "suhailmu"
+  },
+  "description": "DeepSeek V4.1 Flash as a cheap, sandboxed coding helper for Claude Code.",
+  "plugins": [
+    {
+      "name": "deepseek-flash",
+      "source": "./",
+      "description": "Hand bounded coding jobs from Claude Code to DeepSeek V4.1 Flash, cheaply and in a sandbox; Claude reviews the patch."
+    }
+  ]
+}
