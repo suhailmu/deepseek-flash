@@ -10,6 +10,8 @@ A typical small job costs well under a cent; a real change in a 47,000-line C++/
 
 ## Install
 
+A step-by-step guide, in Simplified Technical English: [docs/install-guide.md](docs/install-guide.md).
+
 In Claude Code:
 
 ```
