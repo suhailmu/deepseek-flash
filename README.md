@@ -10,7 +10,8 @@ A typical small job costs well under a cent; a real change in a 47,000-line C++/
 
 ## Install
 
-A step-by-step guide, in Simplified Technical English: [docs/install-guide.md](docs/install-guide.md).
+A step-by-step guide, in Simplified Technical English: [docs/install-guide.md](docs/install-guide.md)
+([PDF](https://github.com/suhailmu/deepseek-flash/releases/latest/download/deepseek-flash-install-guide.pdf)).
 
 In Claude Code:
 

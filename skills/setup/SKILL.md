@@ -1,6 +1,6 @@
 ---
 name: setup
-description: Set up DeepSeek Flash for Claude Code, or check the setup. Saves the user's OpenRouter key without it ever entering the chat, and checks OpenCode, the key, credit and the DeepInfra route. Use when the user wants to set up or test DeepSeek Flash, add or replace the key, or when a DeepSeek Flash job reports a missing or rejected key, no credit, or a missing OpenCode.
+description: Set up DeepSeek Flash for Claude Code, or check the setup. Saves the user's OpenRouter key without it ever entering the chat, and checks OpenCode, the key, credit and the DeepInfra route. Use when the user wants to set up or test DeepSeek Flash, add or replace the key, or asks how to install or use it, or when a DeepSeek Flash job reports a missing or rejected key, no credit, or a missing OpenCode.
 ---
 
 # Set up DeepSeek Flash
@@ -42,7 +42,12 @@ python3 "${CLAUDE_PLUGIN_ROOT}/skills/delegate/flash_job.py"
 6. **Done.** Tell the user how to use it:
    - ask Claude to "hand this to DeepSeek Flash: ..." for a bounded job (or `/deepseek-flash:delegate`);
    - `/deepseek-flash:usage` shows what it has cost;
-   - `remove-key` deletes the saved key; uninstalling the plugin does not.
+   - `remove-key` deletes the saved key; uninstalling the plugin does not;
+   - the step-by-step guide (install, setup, use, faults and corrections, update, removal) is in
+     `${CLAUDE_PLUGIN_ROOT}/docs/install-guide.md`, and online at
+     https://github.com/suhailmu/deepseek-flash/blob/main/docs/install-guide.md (PDF:
+     https://github.com/suhailmu/deepseek-flash/releases/latest/download/deepseek-flash-install-guide.pdf).
+     When the user asks how to install or use the plugin, answer from that guide.
 
 ## Notes
 
