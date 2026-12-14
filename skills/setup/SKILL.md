@@ -43,11 +43,12 @@ python3 "${CLAUDE_PLUGIN_ROOT}/skills/delegate/flash_job.py"
    - ask Claude to "hand this to DeepSeek Flash: ..." for a bounded job (or `/deepseek-flash:delegate`);
    - `/deepseek-flash:usage` shows what it has cost;
    - `remove-key` deletes the saved key; uninstalling the plugin does not;
-   - the step-by-step guide (install, setup, use, faults and corrections, update, removal) is in
-     `${CLAUDE_PLUGIN_ROOT}/docs/install-guide.md`, and online at
-     https://github.com/suhailmu/deepseek-flash/blob/main/docs/install-guide.md (PDF:
+   - the step-by-step guide (install, setup, use, faults and corrections, update, removal) is online
+     at https://github.com/suhailmu/deepseek-flash/blob/main/docs/install-guide.md (PDF:
      https://github.com/suhailmu/deepseek-flash/releases/latest/download/deepseek-flash-install-guide.pdf).
-     When the user asks how to install or use the plugin, answer from that guide.
+     When the user asks how to install or use the plugin, read the local copy,
+     `${CLAUDE_PLUGIN_ROOT}/docs/install-guide.md`, and answer from it. Give the user the two links
+     above, not the local path: it is inside the plugin cache, and a shortened form of it leads nowhere.
 
 ## Notes
 

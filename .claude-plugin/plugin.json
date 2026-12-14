@@ -1,6 +1,6 @@
 {
   "name": "deepseek-flash",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Hand bounded coding jobs from Claude Code to DeepSeek V4.1 Flash (through OpenRouter, pinned to DeepInfra), in a sandboxed git worktree with a cost cap. Claude reviews the patch before anything is applied.",
   "author": {
     "name": "suhailmu"
